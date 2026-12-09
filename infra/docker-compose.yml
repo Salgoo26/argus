@@ -4,7 +4,7 @@
 # M0: DB 2개 / M1: argus-migrate, argus-api / M2: platform-migrate, platform-seed, platform-api, platform-relay
 # M3: argus-worker / M5: platform-web, argus-web
 # 커머스 확장 F6: mock-pg(가상 PG)·mock-courier(가상 택배) + 각자의 DB
-# Caddy·backup은 첫 배포 때 추가 (architecture 7-2).
+# 운영(VM)은 docker-compose.prod.yml을 덧붙인다 — GHCR 이미지, Caddy 입구, backup (architecture 7-2).
 #
 # 테스트: docker compose run --rm argus-api-test      (profile "test" — up 할 때는 뜨지 않음)
 #         docker compose run --rm platform-api-test

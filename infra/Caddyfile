@@ -1,0 +1,73 @@
+# 운영 웹 입구 (architecture 7-2) — docker-compose.prod.yml의 caddy가 읽는다
+# 값은 VM .env에서: DOMAIN, ACME_EMAIL, ADMIN_ALLOW_IPS(공백 구분 IP·CIDR)
+#
+#   shop.<도메인>   고객 화면(공개) + 관리자 /admin(허용 IP만). /api/* → platform-api (접두사 /api를 떼고 전달 —
+#                   platform-web의 rewrite와 같은 모양)
+#   argus.<도메인>  Argus 전체(허용 IP만). /api/* → argus-api (경로 그대로 — /ingest는 밖에 열지 않는다)
+#   pay.<도메인>    가상 PG 결제창 — 브라우저가 직접 연다 (외부 수탁사 흉내, architecture 2-5)
+#
+# /api는 화면 서버를 거치지 않고 API로 직접 보낸다 → 접속기록에 실제 접속지가 남는다 (3-2 #1).
+# Caddy는 클라이언트가 보낸 X-Forwarded-For를 믿지 않고 실제 접속 IP로 다시 쓴다(trusted_proxies 미설정),
+# API는 이 Caddy 주소만 신뢰 프록시로 둔다 (CLAUDE.md 3절 #10).
+{
+	email {$ACME_EMAIL}
+}
+
+# 보안 헤더 (7-2 "보안 헤더는 Caddy에서"). Next.js 화면의 인라인 스크립트 때문에 script-src에 'unsafe-inline'
+(security_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+}
+
+shop.{$DOMAIN} {
+	import security_headers
+	# 결제창은 쇼핑몰이 pay.<도메인>으로 폼을 보내 연다
+	header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; form-action 'self' https://pay.{$DOMAIN}; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+
+	# 관리자 화면·관리자 API는 허용 IP만 (고객 화면은 공개)
+	@admin_denied {
+		path /admin /admin/* /api/admin /api/admin/*
+		not remote_ip {$ADMIN_ALLOW_IPS}
+	}
+
+	# route: 적은 순서대로 실행 (차단 → API → 화면)
+	route {
+		respond @admin_denied 403
+		handle_path /api/* {
+			reverse_proxy platform-api:8000
+		}
+		reverse_proxy platform-web:3000
+	}
+}
+
+argus.{$DOMAIN} {
+	import security_headers
+	header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+
+	# Argus 전체가 허용 IP만 — 정보보호 담당자·취급자용 내부 시스템
+	@denied not remote_ip {$ADMIN_ALLOW_IPS}
+
+	route {
+		respond @denied 403
+		# 소명 첨부는 파일당 5MB, 요청당 1개 — multipart 여유를 두고 6MB에서 자른다 (LOG-07)
+		request_body {
+			max_size 6MB
+		}
+		reverse_proxy /api/* argus-api:8000
+		reverse_proxy argus-web:3000
+	}
+}
+
+pay.{$DOMAIN} {
+	import security_headers
+	# 결제 후 쇼핑몰로 돌아간다 (폼 제출 뒤 이동도 form-action 대상)
+	header Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'self' https://shop.{$DOMAIN}; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+
+	reverse_proxy mock-pg:8000
+}
