@@ -1,0 +1,175 @@
+# 운영(VM) 구성 — docker-compose.yml 위에 덧붙이는 덮어쓰기 파일 (architecture 7-2)
+#   VM의 .env:  COMPOSE_FILE=infra/docker-compose.yml:infra/docker-compose.prod.yml
+#   실행:       docker compose pull && docker compose up -d
+#
+# 로컬과 같은 구성에서 달라지는 것만 적는다:
+# - 이미지: 로컬 빌드 대신 GHCR의 커밋 SHA 태그 (main 빌드 & 게시 ②, IMAGE_TAG로 지정)
+# - 외부 입구는 caddy 하나(80/443) + DB 툴 입구 db-gateway(6432) — 그 밖의 호스트 포트는 모두 닫는다
+# - caddy는 edge-net으로 화면·API·결제창에만 닿는다 (DB 네트워크에는 붙지 않는다)
+# - 신뢰 프록시 = caddy 고정 주소 하나 (CLAUDE.md 3절 #10)
+# - backup: 일 1회 pg_dump + 볼륨, 암호화, 7일 보관 (architecture 8-4)
+# 테스트 컨테이너(profile test)는 운영에서 띄우지 않는다.
+
+services:
+  # ── 웹 입구 (유일) — HTTPS 자동 발급·갱신(§7④), 라우팅, 관리자 경로 IP 제한, 보안 헤더 ──
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL in .env}
+      # 관리자 경로·Argus 전체에 들어올 수 있는 IP — 공백 구분 IP·CIDR (코드가 아닌 서버 설정, 7-2)
+      ADMIN_ALLOW_IPS: ${ADMIN_ALLOW_IPS:?set ADMIN_ALLOW_IPS in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - platform-web
+      - argus-web
+      - mock-pg
+    networks:
+      edge-net:
+        # API가 X-Forwarded-For를 믿는 유일한 주소 (아래 *_TRUSTED_PROXIES)
+        ipv4_address: 172.30.0.10
+
+  # ── 플랫폼 ───────────────────────────────────────────────
+  platform-migrate:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/platform-api:${IMAGE_TAG:?set IMAGE_TAG in .env}
+
+  platform-seed:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/platform-api:${IMAGE_TAG}
+
+  platform-api:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/platform-api:${IMAGE_TAG}
+    environment:
+      PLATFORM_TRUSTED_PROXIES: 172.30.0.10
+      PLATFORM_PG_CHECKOUT_URL: https://pay.${DOMAIN}/checkout
+    ports: !reset []
+    networks:
+      - edge-net
+
+  platform-relay:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/platform-api:${IMAGE_TAG}
+
+  platform-web:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/platform-web:${IMAGE_TAG}
+    ports: !reset []
+    networks:
+      - edge-net
+
+  # DB 툴 입구 — Caddy를 거치지 않는 TCP 입구라 IP 제한은 클라우드 방화벽에서 건다(관리자 허용 IP만, 7-2)
+  db-gateway:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/db-gateway:${IMAGE_TAG}
+    ports: !override
+      - "${DB_GATEWAY_PORT:-6432}:6432"
+
+  db-gateway-seed:
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/db-gateway:${IMAGE_TAG}
+
+  # ── 가상 PG·택배 (외부 수탁사 흉내, Argus 감시 대상 아님) ──
+  mock-pg-db:
+    ports: !reset []
+
+  # 결제창은 브라우저가 직접 연다 → pay.<도메인>으로 Caddy가 전달
+  mock-pg:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/mock-pg:${IMAGE_TAG}
+    environment:
+      MOCKPG_PUBLIC_URL: https://pay.${DOMAIN}
+      MOCKPG_ALLOWED_RETURN_ORIGINS: https://shop.${DOMAIN}
+    ports: !reset []
+    networks:
+      - edge-net
+
+  mock-courier-db:
+    ports: !reset []
+
+  mock-courier:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/mock-courier:${IMAGE_TAG}
+
+  # ── Argus ────────────────────────────────────────────────
+  argus-db:
+    ports: !reset []
+
+  argus-migrate:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/argus-api:${IMAGE_TAG}
+
+  argus-api:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/argus-api:${IMAGE_TAG}
+    environment:
+      ARGUS_TRUSTED_PROXIES: 172.30.0.10
+      ARGUS_PLATFORM_ADMIN_URL: https://shop.${DOMAIN}/admin
+    ports: !reset []
+    networks:
+      - edge-net
+
+  argus-worker:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/argus-api:${IMAGE_TAG}
+
+  argus-web:
+    build: !reset null
+    image: ${IMAGE_REGISTRY:-ghcr.io/salgoo26/argus}/argus-web:${IMAGE_TAG}
+    ports: !reset []
+    networks:
+      - edge-net
+
+  # ── 백업 (architecture 8-4) ──────────────────────────────
+  # 일 1회 platform·argus DB pg_dump + 첨부·게이트웨이 원문 볼륨 → age 공개키로 암호화 → 7일 보관.
+  # VM에는 공개키만 둔다 — 서버가 털려도 백업은 복호화할 수 없다(개인키는 사용자가 따로 보관).
+  # 지금 한 번: docker compose run --rm backup once   (CD는 배포 전에 이것을 실행한다, 8-1 ③)
+  backup:
+    build: ./backup
+    image: argus-backup:local
+    restart: unless-stopped
+    environment:
+      PLATFORM_DB_HOST: platform-db
+      PLATFORM_DB_NAME: ${PLATFORM_DB_NAME}
+      PLATFORM_DB_USER: ${PLATFORM_DB_USER}
+      PLATFORM_DB_PASSWORD: ${PLATFORM_DB_PASSWORD}
+      # Argus는 소유자 계정으로 덤프 (앱 계정은 일부 테이블을 읽지 못한다)
+      ARGUS_DB_HOST: argus-db
+      ARGUS_DB_NAME: ${ARGUS_DB_NAME}
+      ARGUS_DB_USER: ${ARGUS_DB_USER}
+      ARGUS_DB_PASSWORD: ${ARGUS_DB_PASSWORD}
+      BACKUP_AGE_RECIPIENT: ${BACKUP_AGE_RECIPIENT:?set BACKUP_AGE_RECIPIENT in .env}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+      BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-18}
+    volumes:
+      # 볼륨은 읽기 전용으로만 — DB 행(해시·지문)과 파일이 함께 복구돼야 대조가 맞는다
+      - argus-attachments:/src/attachments:ro
+      - gateway-data:/src/gateway-data:ro
+      - ${BACKUP_DIR:-/srv/argus-backups}:/backups
+    depends_on:
+      platform-db:
+        condition: service_healthy
+      argus-db:
+        condition: service_healthy
+    networks:
+      - platform-net
+      - argus-net
+
+networks:
+  # 입구(caddy) ↔ 화면·API·결제창. DB는 이 네트워크에 없다
+  edge-net:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
+
+volumes:
+  caddy-data:
+  caddy-config:
