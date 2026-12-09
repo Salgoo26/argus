@@ -1,0 +1,112 @@
+# 배포 CD (architecture 8-1 ③, 8-2 "배포 트리거 = 릴리스 태그") — main 머지로는 배포하지 않는다
+#   git tag v1.2.0 <main의 커밋> && git push origin v1.2.0
+#
+# 1) 이미지 버전 태그: 앱마다 그 커밋까지의 main 빌드 중 가장 최근 이미지(커밋 SHA 태그)에 v1.2.0을 붙인다
+#    (빌드 & 게시 ②는 바뀐 앱만 빌드하므로, 앱마다 최신 이미지의 SHA가 다를 수 있다)
+# 2) SSH로 VM에 들어가 그 버전의 scripts/deploy.sh 실행: 백업 → 마이그레이션 → 기동 → 헬스체크 → 실패 시 롤백
+#
+# 필요한 저장소 시크릿 (Settings → Secrets and variables → Actions):
+#   VM_HOST         VM 주소(IP 또는 호스트 이름)
+#   VM_USER         배포 계정 (docker 그룹)
+#   VM_SSH_KEY      배포 전용 SSH 개인키 (VM의 authorized_keys에 공개키)
+#   VM_KNOWN_HOSTS  VM 호스트 키 한 줄 (ssh-keyscan 결과) — 처음 보는 서버에 붙지 않게
+name: Deploy
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# 배포는 하나씩, 진행 중인 배포를 끊지 않는다
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  tag-images:
+    name: tag images (${{ github.ref_name }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # GHCR 태그 추가
+    env:
+      TAG: ${{ github.ref_name }}
+      REGISTRY: ghcr.io/salgoo26/argus
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # 태그 형식 + main에 들어간 커밋인지 확인 — 리뷰·CI를 거치지 않은 브랜치 커밋은 배포하지 않는다
+      - name: Check tag
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::버전 태그 형식이 아닙니다: $TAG (vX.Y.Z)"; exit 1
+          fi
+          git fetch --quiet origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::main에 머지된 커밋에만 배포 태그를 붙인다: $GITHUB_SHA"; exit 1
+          fi
+
+      - name: Login to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      # 앱마다 태그 커밋에서 main의 첫 부모를 따라 내려가며(= main push 단위) 이미지가 있는 첫 SHA를 찾는다
+      - name: Add version tag to images
+        run: |
+          for app in argus-api argus-web platform-api platform-web db-gateway mock-pg mock-courier; do
+            found=""
+            for sha in $(git rev-list --first-parent --max-count=300 "$GITHUB_SHA"); do
+              if docker buildx imagetools inspect "$REGISTRY/$app:$sha" >/dev/null 2>&1; then
+                found="$sha"; break
+              fi
+            done
+            if [ -z "$found" ]; then
+              echo "::error::$app 이미지를 찾지 못했다 — Build & Publish를 수동 실행(전체 빌드)한 뒤 다시 태그"; exit 1
+            fi
+            docker buildx imagetools create -t "$REGISTRY/$app:$TAG" "$REGISTRY/$app:$found"
+            echo "$app: $found → $TAG"
+          done
+
+      - name: Logout
+        if: always()
+        run: docker logout ghcr.io
+
+  deploy:
+    name: deploy to VM (${{ github.ref_name }})
+    needs: tag-images
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Prepare SSH
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+      # 배포할 버전의 deploy.sh를 꺼내 실행 (VM에 체크아웃된 옛 버전이 아니라)
+      - name: Deploy
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USER: ${{ secrets.VM_USER }}
+        run: |
+          ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes -o BatchMode=yes \
+            "$VM_USER@$VM_HOST" \
+            "set -e; cd /srv/argus && git fetch --quiet --force --tags origin \
+             && git show '$TAG:scripts/deploy.sh' > /tmp/argus-deploy.sh \
+             && bash /tmp/argus-deploy.sh '$TAG'"
+
+      - name: Remove SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
