@@ -1,0 +1,126 @@
+# main 빌드 & 게시 (architecture 8-1 ②, 8-5 "Skeleton 로컬 동작 후")
+# - main에 머지되면 바뀐 앱만 runtime 이미지를 빌드한다(경로 필터: apps/<앱>/ 아래 변경)
+# - Trivy 이미지 스캔(취약점 + 이미지 안 시크릿) — report-only, 결과는 Security 탭(SARIF)
+# - GHCR에 push, 태그는 커밋 SHA (불변 — 롤백 때 같은 이미지를 다시 쓴다, 8-2)
+# - 버전 태그(v*) 부여와 VM 배포는 CD(③)에서 한다
+# 수동 실행(workflow_dispatch)은 전체 앱을 빌드한다 — 첫 게시, 레지스트리 정리 뒤 재게시용
+# 이 파일을 고치는 PR에서는 전체 앱을 빌드·스캔만 하고 push는 하지 않는다 — 머지 전에 워크플로 자체를 검증
+name: Build & Publish
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths: [".github/workflows/build.yml"]
+  workflow_dispatch:
+
+# 기본은 읽기만. 게시·스캔 결과 업로드 권한은 해당 job에만 준다
+permissions:
+  contents: read
+
+# 머지가 연달아 와도 앞선 게시를 중간에 끊지 않는다 (순서대로 실행)
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # 바뀐 앱 목록 → 다음 job의 matrix
+  changes:
+    name: detect changed apps
+    runs-on: ubuntu-latest
+    outputs:
+      apps: ${{ steps.filter.outputs.apps }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # 머지 이전 커밋과 비교하려면 이력이 필요
+          persist-credentials: false
+
+      # 서드파티 경로 필터 Action 대신 git diff로 직접 계산 (CI의 gitleaks·trivy와 같은 방침)
+      - name: Filter by path
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          all="argus-api argus-web platform-api platform-web db-gateway mock-pg mock-courier"
+          # 수동 실행, 브랜치 첫 push(before=000…), 비교 대상 커밋이 없으면(강제 push 등) 전부 빌드
+          if [ "$EVENT" != "push" ] || [ -z "${BEFORE//0/}" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            selected="$all"
+          else
+            changed=$(git diff --name-only "$BEFORE" "$AFTER")
+            selected=""
+            for app in $all; do
+              if printf '%s\n' "$changed" | grep -q "^apps/$app/"; then
+                selected="$selected $app"
+              fi
+            done
+          fi
+          # 바뀐 앱이 없으면 [] — publish job을 건너뛴다 (빈 줄이 [""]가 되지 않게 따로 처리)
+          if [ -z "${selected// /}" ]; then
+            json='[]'
+          else
+            json=$(printf '%s\n' $selected | jq -R . | jq -cs .)
+          fi
+          echo "빌드 대상: $json"
+          echo "apps=$json" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: build & publish (${{ matrix.app }})
+    needs: changes
+    if: needs.changes.outputs.apps != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # GHCR push
+      security-events: write # Trivy 결과(SARIF)를 Security 탭에 올림
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJson(needs.changes.outputs.apps) }}
+    env:
+      # GHCR 이름은 소문자여야 한다 — ghcr.io/<owner>/argus/<앱>:<커밋 SHA>
+      IMAGE: ghcr.io/salgoo26/argus/${{ matrix.app }}:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # amd64 단일 빌드 (architecture 7-3). source 라벨로 GHCR 패키지를 이 레포에 연결
+      - name: Build
+        run: |
+          docker build --platform linux/amd64 --target runtime \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.revision=${{ github.sha }}" \
+            -t "$IMAGE" apps/${{ matrix.app }}
+
+      # report-only (--exit-code 0): 결과를 보고 보안성 검토 단계에서 조치, 이후 Critical/High 차단으로 전환 (8-2)
+      # 취약점 + 이미지 안 시크릿(8-2 "이미지에 시크릿이 들어가지 않도록") 둘 다 검사
+      - name: Scan image (trivy)
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD:/out" \
+            aquasec/trivy:0.74.0 image \
+              --scanners vuln,secret \
+              --severity LOW,MEDIUM,HIGH,CRITICAL \
+              --exit-code 0 \
+              --format sarif --output /out/trivy-${{ matrix.app }}.sarif \
+              "$IMAGE"
+
+      - name: Upload scan result
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: trivy-${{ matrix.app }}.sarif
+          category: trivy-image-${{ matrix.app }}
+
+      # 토큰은 이 job의 GITHUB_TOKEN(packages: write)만 — 저장된 시크릿을 쓰지 않는다
+      - name: Push to GHCR
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE"
+          docker logout ghcr.io
