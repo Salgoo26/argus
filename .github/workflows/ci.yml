@@ -5,7 +5,7 @@
 # - 설정 파일 스캔(Trivy config, report-only) + 도커 빌드 가능 여부(push 안 함) — M1부터 (architecture 8-5)
 # - Walking Skeleton 시나리오 E2E(전체 스택 + 해시체인 검증) — M6부터
 # CodeQL은 GitHub 기본 설정(default setup)으로 별도 실행된다.
-# Trivy 이미지 스캔은 main 빌드 단계(②)에서 "Skeleton 로컬 동작 후" 추가.
+# Trivy 이미지 스캔·GHCR 게시는 main 빌드 단계(②) — build.yml.
 name: CI
 
 on:
